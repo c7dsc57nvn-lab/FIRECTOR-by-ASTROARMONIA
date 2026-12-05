@@ -21,6 +21,11 @@ def home():
 def google_search_verification():
     return FileResponse(ROOT / 'google07be8a8a7fd19d85.html', media_type='text/html')
 
+
+@app.get('/assets/firector-loading-logo.jpg', include_in_schema=False)
+def loading_logo():
+    return FileResponse(ROOT / 'assets' / 'firector-loading-logo.jpg', media_type='image/jpeg')
+
 @app.get('/healthz')
 def healthz():
     return {'app': 'FIRECTOR', 'status': 'running', 'nasa_key_configured': bool(os.getenv('NASA_FIRMS_KEY'))}

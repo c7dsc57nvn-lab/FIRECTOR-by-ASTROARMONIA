@@ -23,7 +23,46 @@ header{padding:17px 26px;background:var(--paper);border-bottom:1px solid var(--e
 /* Burned Earth is a real Copernicus GWIS WMS map overlay, not a heatmap. */
 .burn-info{font-size:11px;color:var(--muted);line-height:1.6}
 .burn-note{border-left:3px solid #95603c;padding-left:9px;margin-top:10px}
+
+/* Satellite startup screen; API-driven, not a simulated percentage. */
+#firectorLoader{position:fixed;inset:0;z-index:100000;background:#f7f0e2;display:grid;place-items:center;padding:20px;overflow-y:auto;transition:opacity .45s ease,visibility .45s ease}
+#firectorLoader.loader-off{opacity:0;visibility:hidden;pointer-events:none}
+.loader-panel{width:min(500px,100%);background:#fffcf6;border:1px solid #dfd6c6;border-radius:20px;padding:24px 28px;box-shadow:0 20px 70px #312c201a;text-align:center}
+.loader-brand{display:block;width:min(270px,78%);height:auto;max-height:270px;object-fit:contain;margin:0 auto 10px}
+.loader-label{font-size:11px;letter-spacing:2px;color:#536a54;font-weight:800;text-transform:uppercase}
+.loader-title{font-size:19px;font-weight:780;color:#252923;margin:12px 0 5px}
+.loader-subtitle{font-size:12px;color:#6b6e63;margin:0 0 16px;min-height:18px}
+.loader-track{height:13px;width:100%;border-radius:20px;overflow:hidden;background:#e8e0d1;border:1px solid #d6cdbd}
+#loaderProgress{height:100%;width:0%;background:linear-gradient(90deg,#536a32,#c6582e);border-radius:20px;transition:width .35s ease}
+.loader-progress-text{font-variant-numeric:tabular-nums;font-weight:800;color:#344b2e;font-size:15px;margin-top:8px}
+.loader-services{display:grid;gap:7px;margin:17px 0 12px;text-align:left}
+.loader-service{display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:12px;padding:8px 11px;background:#f3eee4;border-radius:8px}
+.loader-service span:last-child{font-weight:750;color:#79796b;text-align:right}.loader-service[data-state=ready] span:last-child{color:#3e6b38}.loader-service[data-state=failed] span:last-child{color:#a34838}
+.loader-foot{font-size:11px;color:#777b72;line-height:1.55}.loader-actions{margin-top:12px;display:none}.loader-actions button{margin:0 auto;min-width:160px}
+@media(max-height:700px){.loader-panel{padding:14px 20px}.loader-brand{width:160px;max-height:160px}.loader-services{gap:4px;margin:10px 0}.loader-service{padding:5px 9px}}
+@media(prefers-reduced-motion:reduce){#firectorLoader,#loaderProgress{transition:none}}
 </style></head><body>
+<div id="firectorLoader" role="status" aria-live="polite" aria-label="Loading FIRECTOR satellite observations">
+  <div class="loader-panel">
+    <img class="loader-brand" src="/assets/firector-loading-logo.jpg" alt="FIRECTOR by ASTROARMONIA" fetchpriority="high">
+    <div class="loader-label">Worldwide satellite fire observations</div>
+    <div class="loader-title">Connecting satellite services</div>
+    <p class="loader-subtitle" id="loaderMessage">Checking live NASA feeds and supporting services…</p>
+    <div class="loader-track" role="progressbar" aria-label="Satellite setup progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="loaderTrack"><div id="loaderProgress"></div></div>
+    <div class="loader-progress-text" id="loaderPercent">0%</div>
+    <div class="loader-services">
+      <div class="loader-service" id="load-viirs" data-state="waiting"><span>NASA VIIRS</span><span>Checking…</span></div>
+      <div class="loader-service" id="load-modis" data-state="waiting"><span>NASA MODIS</span><span>Checking…</span></div>
+      <div class="loader-service" id="load-s3" data-state="waiting"><span>Sentinel-3 A/B</span><span>Checking…</span></div>
+      <div class="loader-service" id="load-msg" data-state="waiting"><span>Meteosat</span><span>Checking…</span></div>
+      <div class="loader-service" data-state="ready"><span>Sentinel-2</span><span>On-demand catalogue</span></div>
+      <div class="loader-service" id="load-map" data-state="waiting"><span>World fire map</span><span>Waiting for snapshot…</span></div>
+    </div>
+    <div class="loader-foot" id="loaderFoot">Satellite status shows service availability, not verified wildfires. Loading has a time limit so the app remains accessible.</div>
+    <div class="loader-actions" id="loaderActions"><button type="button" id="loaderEnter">Open FIRECTOR</button></div>
+  </div>
+</div>
+
 <header><div><div class="brand"><b>FIRE</b>CTOR</div><div class="byline">by ASTROARMONIA</div><div class="eyebrow">Worldwide fire observation network</div></div><div class="pill" id="headerStatus">SATELLITE OBSERVATIONS</div></header>
 <div class="layout"><aside><div class="eyebrow">Data Sources</div>
 <div class="source"><strong>VIIRS</strong><span class="tag" id="viirsStatus">Checking</span></div>
@@ -96,7 +135,7 @@ function chooseEvent(ev){selected=ev;$('detailTitle').textContent=(ev.screening_
 async function loadQuality(){try{const q=await getJSON('/api/world/quality');const age=q.latest_observation_age_minutes;const ageText=age===null?'none available':Math.max(0,age).toFixed(0)+' min old';$('qualityStatus').textContent='Feed: '+q.data_state+' | Latest observation: '+ageText+' | Ambiguous groups: '+q.ambiguous_groups+' | Exact source-row repeats removed: '+q.exact_repeated_source_rows_removed+' | Independent accuracy: NOT VALIDATED';$('auditInfo').textContent='Last retrieval: '+showUTC(q.retrieved_at)+' | Audit: /api/world/audit'}catch(e){$('qualityStatus').textContent='Quality check unavailable: '+e.message}}
 async function loadMap(){const rev=++revision;const b=map.getBounds();const width=b.getEast()-b.getWest();const wrap=x=>((x+180)%360+360)%360-180;
 const west=width>=360?-180:wrap(b.getWest());const east=width>=360?180:wrap(b.getEast());
-const q=new URLSearchParams({night_only:String($('nightToggle').checked),include_review:String($('showAllThermalToggle').checked),west:west.toFixed(4),south:Math.max(-90,b.getSouth()).toFixed(4),east:east.toFixed(4),north:Math.min(90,b.getNorth()).toFixed(4),zoom:Math.round(map.getZoom())});try{const data=await getJSON('/api/world/map?'+q);if(rev!==revision)return;markers.clearLayers();for(const m of data.markers){const many=m.events>1;const isReview=!many && m.screening_status && m.screening_status!=='candidate';const cm=L.circleMarker([m.lat,m.lon],{radius:many?Math.min(19,8+Math.log2(m.events+1)*2):6,color:isReview?'#777d74':many?'#6d705b':'#b45f42',fillColor:isReview?'#a1a39b':$('intensityToggle').checked?frpColor(m.frp_peak_mw):(many?'#78846b':'#c96a4b'),fillOpacity:isReview?.45:.72,weight:1.5,dashArray:isReview?'3 3':null}).addTo(markers);if(many){cm.bindTooltip(fmt(m.events)+' candidate events');cm.on('click',()=>map.setView([m.lat,m.lon],Math.min(map.getZoom()+3,12)))}else if(m.event){cm.bindTooltip((isReview?'Review-only thermal anomaly':'Possible fire (unverified)')+' · '+m.observations+' observation(s) · peak FRP '+(m.frp_peak_mw==null?'unavailable':m.frp_peak_mw+' MW'));cm.on('click',()=>chooseEvent(m.event))}}$('mapLabel').textContent=fmt(data.visible_event_count)+($('nightToggle').checked?' candidate events with night observations in view':' detections in view')+(data.display_clustering_enabled?' · display clustering at this zoom':' · individual events at this zoom')+(data.markers_limited?' · marker limit applied':'')}catch(e){if(rev===revision)$('mapLabel').textContent='Map snapshot unavailable: '+e.message}}
+const q=new URLSearchParams({night_only:String($('nightToggle').checked),include_review:String($('showAllThermalToggle').checked),west:west.toFixed(4),south:Math.max(-90,b.getSouth()).toFixed(4),east:east.toFixed(4),north:Math.min(90,b.getNorth()).toFixed(4),zoom:Math.round(map.getZoom())});try{const data=await getJSON('/api/world/map?'+q);if(rev!==revision)return;if(window.firectorLoaderMapReady)window.firectorLoaderMapReady();markers.clearLayers();for(const m of data.markers){const many=m.events>1;const isReview=!many && m.screening_status && m.screening_status!=='candidate';const cm=L.circleMarker([m.lat,m.lon],{radius:many?Math.min(19,8+Math.log2(m.events+1)*2):6,color:isReview?'#777d74':many?'#6d705b':'#b45f42',fillColor:isReview?'#a1a39b':$('intensityToggle').checked?frpColor(m.frp_peak_mw):(many?'#78846b':'#c96a4b'),fillOpacity:isReview?.45:.72,weight:1.5,dashArray:isReview?'3 3':null}).addTo(markers);if(many){cm.bindTooltip(fmt(m.events)+' candidate events');cm.on('click',()=>map.setView([m.lat,m.lon],Math.min(map.getZoom()+3,12)))}else if(m.event){cm.bindTooltip((isReview?'Review-only thermal anomaly':'Possible fire (unverified)')+' · '+m.observations+' observation(s) · peak FRP '+(m.frp_peak_mw==null?'unavailable':m.frp_peak_mw+' MW'));cm.on('click',()=>chooseEvent(m.event))}}$('mapLabel').textContent=fmt(data.visible_event_count)+($('nightToggle').checked?' candidate events with night observations in view':' detections in view')+(data.display_clustering_enabled?' · display clustering at this zoom':' · individual events at this zoom')+(data.markers_limited?' · marker limit applied':'')}catch(e){if(rev===revision)$('mapLabel').textContent='Map snapshot unavailable: '+e.message}}
 async function refresh(){if(loading)return;loading=true;try{
  const state=await getJSON('/api/world/feed-status');renderFeedStatus(state);
  if(state.snapshot_available && state.snapshot_version!==lastSnapshotVersion){
@@ -374,5 +413,95 @@ chooseEvent=function(ev){beforeS3Choose(ev);++s3ReviewRevision;$('s3ReviewBtn').
 $('s3ReviewBtn').addEventListener('click',reviewS3);
 $('autoS3Toggle').addEventListener('change',()=>{if($('autoS3Toggle').checked && selected)reviewS3()});
 getS3Status().catch(()=>{});
+</script>
+
+<script>
+/* Initial loading UI: reflects actual API responses, not guesses about active satellite links. */
+(function () {
+  'use strict';
+  const overlay=document.getElementById('firectorLoader');
+  if(!overlay)return;
+  const label=document.getElementById('loaderMessage');
+  const bar=document.getElementById('loaderProgress');
+  const pct=document.getElementById('loaderPercent');
+  const track=document.getElementById('loaderTrack');
+  const foot=document.getElementById('loaderFoot');
+  const actions=document.getElementById('loaderActions');
+  const enter=document.getElementById('loaderEnter');
+  const items={viirs:25,modis:25,s3:15,msg:15,map:20};
+  const states={viirs:'waiting',modis:'waiting',s3:'waiting',msg:'waiting',map:'waiting'};
+  const terminal=s=>s==='ready'||s==='failed';
+  let done=false, mapLoaded=false, feedAlive=false, pollBusy=false;
+  const started=Date.now();
+  const MAX_MS=55000;
+  let timer=null;
+  function set(key,state,word){
+    if(done || !Object.hasOwn(items,key))return;
+    if(terminal(states[key]) && state==='waiting')return;
+    if(states[key]===state && !word)return;
+    states[key]=state;
+    const row=document.getElementById('load-'+key);
+    row.dataset.state=state;
+    row.lastElementChild.textContent=word||(state==='ready'?'Available':state==='failed'?'Unavailable':'Checking…');
+    render();
+  }
+  function render(){
+    const value=Object.entries(items).reduce((a,[k,w])=>a+(terminal(states[k])?w:0),0);
+    bar.style.width=value+'%';pct.textContent=value+'%';track.setAttribute('aria-valuenow',String(value));
+    const finished=Object.values(states).every(terminal);
+    if(finished)finish();
+  }
+  function finish(){
+    if(done)return;done=true;clearInterval(timer);
+    const failures=Object.values(states).filter(s=>s==='failed').length;
+    label.textContent=failures?'Startup completed with some unavailable sources.':'Satellite checks complete. Opening FIRECTOR…';
+    if(failures){foot.textContent='Unavailable sources remain clearly marked in the app. No data does not mean no fires.';actions.style.display='block';}
+    else{window.setTimeout(close,450)}
+    // If any source failed, allow a short look at the explanation then enter automatically.
+    if(failures)window.setTimeout(close,2400);
+  }
+  function close(){overlay.classList.add('loader-off');overlay.setAttribute('aria-hidden','true');window.setTimeout(()=>{overlay.remove();try{window.dispatchEvent(new Event('resize'));if(typeof map!=='undefined')map.invalidateSize();}catch(e){}},500)}
+  enter.addEventListener('click',close);
+  window.firectorLoaderMapReady=()=>{mapLoaded=true;set('map','ready','Snapshot displayed');};
+  async function jsonWithDeadline(url,ms){
+    const c=new AbortController();const timeout=window.setTimeout(()=>c.abort(),ms);
+    try{const r=await fetch(url,{cache:'no-store',signal:c.signal});if(!r.ok)throw Error('HTTP '+r.status);return await r.json();}
+    finally{clearTimeout(timeout)}
+  }
+  const nasaNames=['VIIRS','MODIS'];
+  async function checkFeeds(){
+    if(pollBusy||done)return;pollBusy=true;
+    try{
+      const d=await jsonWithDeadline('/api/world/feed-status',6000);feedAlive=true;
+      for(const name of nasaNames){
+        const k=name.toLowerCase();if(terminal(states[k]))continue;
+        const f=d.sources&&d.sources[name];if(!f)continue;
+        if(f.state==='online')set(k,'ready','Feed retrieved');
+        else if(f.state==='cached'||f.state==='cached_error')set(k,'ready',f.state==='cached'?'Cached observations':'Cache · download error');
+        else if(f.state==='missing_key'||f.state==='error')set(k,'failed',f.state==='missing_key'?'API key missing':'Feed unavailable');
+        else set(k,'waiting',f.state==='processing'?'Processing…':f.state==='downloading'?'Downloading…':'Connecting…');
+      }
+      if(d.snapshot_available&&!mapLoaded){
+        // Existing refresh loop renders the map; retry only if it has not completed yet.
+        if(typeof loadMap==='function')loadMap().catch(()=>{});
+      }
+    }catch(e){label.textContent='Waiting for the FIRECTOR server…';}
+    finally{pollBusy=false;}
+  }
+  async function checkOptional(key,url,isReady){
+    try{const d=await jsonWithDeadline(url,18000);const yes=isReady(d);set(key,yes?'ready':'failed',yes?'Service reachable':'Not available');}
+    catch(e){set(key,'failed',e.name==='AbortError'?'Timed out':'Unavailable');}
+  }
+  checkFeeds();timer=window.setInterval(checkFeeds,2200);
+  checkOptional('s3','/api/sentinel3/status',d=>Boolean(d.platforms && (d.platforms.A||d.platforms.B) && !d.errors?.WFS));
+  checkOptional('msg','/api/verification/meteosat',d=>d.reachable===true && Boolean(d.wms_layer));
+  window.setTimeout(()=>{
+    if(done)return;
+    for(const k of Object.keys(states))if(!terminal(states[k]))set(k,'failed',k==='map'?'Snapshot not yet ready':'Still connecting');
+    if(!done)finish();
+  },MAX_MS);
+  // Keep the screen operable even if a programming error prevents normal setup.
+  window.setTimeout(()=>{if(!done){done=true;clearInterval(timer);actions.style.display='block';label.textContent='Open FIRECTOR to inspect connection details';window.setTimeout(close,2000)}},MAX_MS+3000);
+})();
 </script>
 </body></html>
