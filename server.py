@@ -16,6 +16,11 @@ app = FastAPI(title='FIRECTOR by ASTROARMONIA')
 def home():
     return FileResponse(ROOT / 'index.html')
 
+# Google Search Console: serve the exact uploaded ownership-verification file.
+@app.get('/google07be8a8a7fd19d85.html', include_in_schema=False)
+def google_search_verification():
+    return FileResponse(ROOT / 'google07be8a8a7fd19d85.html', media_type='text/html')
+
 @app.get('/healthz')
 def healthz():
     return {'app': 'FIRECTOR', 'status': 'running', 'nasa_key_configured': bool(os.getenv('NASA_FIRMS_KEY'))}

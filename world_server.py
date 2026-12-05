@@ -3,6 +3,7 @@ Imports the existing application to preserve its NASA and Sentinel-2 endpoints.
 The API credential remains in the local .env file, never the browser.
 """
 import csv
+import gzip
 import hashlib
 import json
 import io
@@ -10,7 +11,7 @@ import math
 import os
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
@@ -29,7 +30,7 @@ original_server.NASA_KEY = os.getenv('NASA_FIRMS_KEY', '').strip()
 SOURCES = {'VIIRS': 'VIIRS_NOAA20_NRT', 'MODIS': 'MODIS_NRT'}
 FIRMS = 'https://firms.modaps.eosdis.nasa.gov/api/area/csv'
 CACHE_TTL = 300
-FUSION_VERSION = '6.0-footprint-aware-event-fusion'
+FUSION_VERSION = '6.1-conservative-review'
 # These are provisional grouping tolerances, not validated location accuracy.
 # A candidate event is NEVER labelled a confirmed active wildfire.
 # Provisional matching tolerances. These are engineering defaults, NOT
@@ -41,7 +42,17 @@ CROSS_SENSOR_SECONDS = 4 * 3600
 MATCH_KM = CROSS_SENSOR_KM
 MATCH_HOURS = CROSS_SENSOR_SECONDS / 3600
 LOCK = threading.Lock()
-CACHE = {'time': 0.0, 'result': None}
+CACHE = {'time': 0.0, 'result': None, 'version': 0}
+FEED = {name: {'state': 'not_started', 'last_success': None, 'error': None} for name in SOURCES}
+FEED_ROWS = {}  # Last successful in-memory source downloads; no credentials stored.
+REFRESHING = False
+LAST_ATTEMPT = None
+RETRY_SECONDS = 60
+# Disk cache is optional and contains only observation rows, never API keys.
+# Recently saved observations can be displayed on process restart while fresh
+# downloads run in parallel. Not a real-time fire feed or permanent storage.
+DISK_CACHE_DIR = Path(os.environ.get('FIRECTOR_CACHE_DIR', str(Path(__file__).parent / '.firector-cache')))
+DISK_CACHE_MAX_AGE_SECONDS = 2 * 3600
 AUDIT_FILE = Path(__file__).resolve().parent / 'firefusion_audit.jsonl'
 
 
@@ -78,7 +89,9 @@ def parse_observation(row, source):
                 'datetime': dt.isoformat().replace('+00:00', 'Z'),
                 'confidence': row.get('confidence', ''), 'frp': row.get('frp', ''),
                 'scan_km': row.get('scan', ''), 'track_km': row.get('track', ''),
-                'daynight': row.get('daynight', '')}
+                'daynight': row.get('daynight', ''),
+                # Often absent in NRT downloads. Never infer type 0 if missing.
+                'hotspot_type': str(row.get('type') or '').strip()}
     except (KeyError, ValueError, TypeError):
         return None
 
@@ -87,12 +100,12 @@ def download_source(source, key):
     # NASA's 1-day request is UTC-calendar-day based, not a rolling 24h window.
     # Request two UTC calendar dates, then filter to the actual last 24 hours.
     url = '/'.join((FIRMS, quote(key, safe=''), SOURCES[source], 'world', '2'))
-    response = requests.get(url, timeout=(15, 180))
+    response = requests.get(url, timeout=(10, 75))
     if not response.ok:
         raise ValueError(f'{source} HTTP {response.status_code} from NASA FIRMS')
     lines = response.text
     if not lines.lstrip().lower().startswith('latitude,'):
-        raise ValueError(f'{source} returned unexpected response instead of CSV: {lines[:120]}')
+        raise ValueError(f'{source} returned an unexpected response instead of CSV (check NASA key or service limits)')
     return [p for p in (parse_observation(r, source) for r in csv.DictReader(io.StringIO(lines))) if p]
 
 
@@ -200,7 +213,26 @@ def deduplicate_exact_records(points):
     return unique, len(points) - len(unique)
 
 
-def fuse_observations(points):
+
+def _valid_frp(value):
+    try:
+        value=float(value)
+        return value if math.isfinite(value) and value>0 else None
+    except (ValueError, TypeError):
+        return None
+
+
+def _frp_series(members):
+    # One peak pixel FRP per source/acquisition (not summed across satellites).
+    values={}
+    for p in members:
+        v=_valid_frp(p.get('frp'))
+        if v is not None:
+            k=(p['source'],p['ts'])
+            values[k]=max(values.get(k,0),v)
+    return [{'source':s,'ts':t,'peak_mw':v} for (s,t),v in sorted(values.items(),key=lambda x:x[0][1])][-24:]
+
+def fuse_observations(points, member_index=None):
     """Footprint-informed candidate event grouping; never confirmed fire count.
 
     Allows adjacent pixels and recurring satellite passes to consolidate while
@@ -227,9 +259,9 @@ def fuse_observations(points):
                 continue
             if distance_km(p, g['anchor']) > MAX_GROUP_DIAMETER_KM:
                 continue
-            # Check proximity to a real member, not to the center of a broad
-            # artificial cluster. The global diameter cap blocks chain merges.
-            if not any(observations_compatible(p,q) for q in g['members']):
+            # Require direct footprint/time compatibility with every member.
+            # This sacrifices some duplicate recall to reduce chain false merges.
+            if not all(observations_compatible(p,q) for q in g['members']):
                 continue
             # New point must be within max diameter of EVERY member. Unlike
             # the old rule, pairs need not all fit the tiny same-pass pixel gap.
@@ -257,6 +289,8 @@ def fuse_observations(points):
         point_hash=hashlib.sha256('|'.join(sorted(
             f"{p['source']}:{p['ts']}:{p['lat']:.5f}:{p['lon']:.5f}" for p in members
         )).encode()).hexdigest()[:16]
+        if member_index is not None:
+            member_index[point_hash]=members
         location=_group_centroid(g)
         # Maximum separation kept in metadata for review; quadratic only for
         # groups smaller than 50 to avoid large-area server stalls.
@@ -268,6 +302,10 @@ def fuse_observations(points):
             'count':len(members),'sources':sources,
             'latest':max(timestamps),'oldest':min(timestamps),
             'examples':members[:8], 'verification':'unverified',
+            'night_count':sum(str(p.get('daynight','')).upper()=='N' for p in members),
+            'day_count':sum(str(p.get('daynight','')).upper()=='D' for p in members),
+            'frp_peak_mw':max((v for p in members if (v:=_valid_frp(p.get('frp'))) is not None),default=None),
+            'frp_series':_frp_series(members),
             'candidate_match':len(members)>1,'independent_confirmation':False,
             'source_agreement':len(sources)>1,
             'max_pairwise_separation_km':round(max_sep,3) if max_sep is not None else None,
@@ -280,62 +318,282 @@ def fuse_observations(points):
     return events
 
 
-def load_world():
-    # The lock prevents simultaneous browser requests from duplicating global downloads.
-    with LOCK:
-        if CACHE['result'] is not None and time.monotonic() - CACHE['time'] < CACHE_TTL:
-            return CACHE['result']
-        key = os.environ.get('NASA_FIRMS_KEY', '').strip()
-        if not key:
-            raise HTTPException(status_code=503, detail='NASA_FIRMS_KEY missing from FIRECTOR/.env')
-        observations, errors = [], {}
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            futures = {source: pool.submit(download_source, source, key) for source in SOURCES}
-            for source, future in futures.items():
+
+# Site screening is *not* wildfire verification. NASA NRT fire products do not
+# reliably identify non-vegetation industrial sources: preserve original rows
+# and let users inspect every excluded marker via Show all thermal detections.
+INDUSTRIAL_SITES_CSV = Path(__file__).with_name('industrial_heat_sources.csv')
+
+
+def industrial_sites():
+    """Curated, public, auditable watch list. Never hard-delete detections."""
+    sites=[]
+    try:
+        with INDUSTRIAL_SITES_CSV.open(newline='',encoding='utf-8-sig') as file:
+            for row in csv.DictReader(file):
                 try:
-                    observations.extend(future.result())
-                except Exception as ex:
-                    errors[source] = (f'{source} request failed ({type(ex).__name__})'
-                                      if not isinstance(ex, ValueError) else str(ex).split('https://')[0][:120])
-        if len(errors) == len(SOURCES):
-            raise HTTPException(status_code=502, detail='Both NASA sources failed: ' + str(errors))
-        now = int(datetime.now(timezone.utc).timestamp())
-        cutoff = now - 86400
-        # Reject old observations, and future-looking records beyond clock skew.
-        observations = [p for p in observations if cutoff <= p['ts'] <= now + 300]
-        fetched_row_count = len(observations)
-        observations, exact_duplicate_rows = deduplicate_exact_records(observations)
-        events = fuse_observations(observations)
+                    lat,lon,radius=float(row['lat']),float(row['lon']),float(row['radius_km'])
+                    if -90<=lat<=90 and -180<=lon<=180 and 0<radius<=2:
+                        sites.append({'name':row['name'],'lat':lat,'lon':lon,'radius_km':radius})
+                except (KeyError,ValueError,TypeError):
+                    continue
+    except OSError:
+        pass
+    return sites
+
+
+INDUSTRIAL_WATCHLIST = industrial_sites()
+
+
+def _weak_confidence(point):
+    """Low confidence is a review signal; never proof that a detection is false."""
+    value=str(point.get('confidence') or '').strip().lower()
+    if point.get('source') == 'VIIRS':
+        return value in ('l','low')
+    if point.get('source') == 'MODIS':
         try:
-            events, msg_stats = meteosat_merge(events)
-        except Exception as ex:
-            msg_stats = {'status': 'error_' + type(ex).__name__, 'checked': 0, 'fire_pixel_hits': 0, 'groups_merged': 0}
-        counts = {source: sum(p['source'] == source for p in observations) for source in SOURCES}
-        result = {'events': events, 'raw_count': len(observations), 'event_count': len(events),
-                  'counts': counts, 'source_errors': errors,
-                  'fetched_row_count': fetched_row_count,
-                  'exact_duplicate_rows': exact_duplicate_rows,
-                  'latest_observation': max((p['datetime'] for p in observations), default=None),
-                  'retrieved_at': datetime.now(timezone.utc).isoformat(),
-                  'coverage': 'Worldwide; rolling last 24 hours',
-                  'match_rule': 'Candidate only: approximate footprint, time, bounded group diameter; unvalidated',
-                  'validation_status': 'not_validated',
-                  'fusion_version': FUSION_VERSION,
-                  'ambiguous_groups': sum(e['ambiguous'] for e in events),
-                  'multisensor_groups': sum(e['source_agreement'] for e in events),
-                  'automatic_candidate_grouping': True, 'meteosat_crosscheck': msg_stats,
-                  'verified_duplicate_groups': 0,
-                  'supporting_imagery_used_in_merging': msg_stats['groups_merged'] > 0,
-                  'operational_warning': 'Research prototype; not for emergency dispatch or safety decisions'}
-        CACHE.update(time=time.monotonic(), result=result)
-        record_audit(result)
-        return result
+            return float(value) < 30
+        except (TypeError,ValueError):
+            return False
+    return False
+
+
+def screen_event(event, members, sites=None):
+    """Conservative candidate/needs-review/known-static-source labelling.
+
+    Candidate only means multiple likely-consistent detections or an
+    explicit NASA vegetation-fire type, NOT verified vegetation or wildfire.
+    No classification is based on FRP/temperature thresholds alone.
+    """
+    sites = INDUSTRIAL_WATCHLIST if sites is None else sites
+    types = {str(p.get('hotspot_type') or '').strip() for p in members}
+    known_nonvegetation = types.intersection({'1','2','3'})
+    if known_nonvegetation:
+        event.update(screening_status='other_heat',
+                     screening_reason='NASA type includes volcano, static land heat or offshore source; review required')
+        return event
+    for site in sites:
+        if distance_km(event,site) <= site['radius_km']:
+            event.update(screening_status='industrial_review',
+                         screening_reason='Near documented industrial site: '+site['name']+' (not proof of a false alarm)',
+                         watchlist_site=site['name'])
+            return event
+    strong=[p for p in members if not _weak_confidence(p)]
+    if not strong:
+        event.update(screening_status='review',
+                     screening_reason='Only low-confidence thermal observations; fire is not ruled out')
+    elif any(str(p.get('hotspot_type') or '').strip() == '0' for p in strong):
+        event.update(screening_status='candidate',
+                     screening_reason='NASA classification: presumed vegetation fire (not field-verified)')
+    elif len({p['source'] for p in strong}) > 1:
+        event.update(screening_status='candidate',
+                     screening_reason='Multiple NASA instruments detected compatible thermal anomalies (not a confirmed wildfire)')
+    elif len(strong) >= 3 and len({(round(p['lat'],5),round(p['lon'],5)) for p in strong}) >= 3:
+        event.update(screening_status='candidate',
+                     screening_reason='Multiple adjacent fire pixels; still provisional, may be non-vegetation heat')
+    else:
+        event.update(screening_status='review',
+                     screening_reason='Insufficient independent fire evidence; single/few thermal detections')
+    return event
+
+
+def candidate_events(events):
+    return [e for e in events if e.get('screening_status')=='candidate']
+
+
+def _build_snapshot(observations, errors):
+    now = int(datetime.now(timezone.utc).timestamp())
+    cutoff = now - 86400
+    # Reject old observations, and future-looking records beyond clock skew.
+    observations = [p for p in observations if cutoff <= p['ts'] <= now + 300]
+    fetched_row_count = len(observations)
+    observations, exact_duplicate_rows = deduplicate_exact_records(observations)
+    member_index = {}
+    events = fuse_observations(observations, member_index)
+    for event in events:
+        screen_event(event, member_index[event['snapshot_group_id']])
+    screen_counts = {status: sum(e['screening_status']==status for e in events)
+                     for status in ('candidate','review','industrial_review','other_heat')}
+    # Coarse shared pixels do not establish incident identity. Preserve groups.
+    msg_stats = {'status': 'review_only', 'checked': 0, 'fire_pixel_hits': 0, 'groups_merged': 0}
+    counts = {source: sum(p['source'] == source for p in observations) for source in SOURCES}
+    result = {'events': events, 'member_index':member_index, 'raw_count': len(observations), 'event_count': len(events),
+              'screening_counts':screen_counts, 'screened_event_count':screen_counts['candidate'],
+              'counts': counts, 'source_errors': errors,
+              'fetched_row_count': fetched_row_count,
+              'exact_duplicate_rows': exact_duplicate_rows,
+              'latest_observation': max((p['datetime'] for p in observations), default=None),
+              'retrieved_at': datetime.now(timezone.utc).isoformat(),
+              'coverage': 'Worldwide; rolling last 24 hours',
+              'match_rule': 'Candidate only: every pair must meet approximate footprint/time limits; no coarse Meteosat pixel merges; unvalidated',
+              'validation_status': 'not_validated',
+              'fusion_version': FUSION_VERSION,
+              'ambiguous_groups': sum(e['ambiguous'] for e in events),
+              'multisensor_groups': sum(e['source_agreement'] for e in events),
+              'automatic_candidate_grouping': True, 'meteosat_crosscheck': msg_stats,
+              'verified_duplicate_groups': 0,
+              'supporting_imagery_used_in_merging': msg_stats['groups_merged'] > 0,
+              'operational_warning': 'Research prototype; not for emergency dispatch or safety decisions'}
+    return result
+
+
+def _save_feed_to_disk(source, rows):
+    if source not in SOURCES:
+        return
+    try:
+        DISK_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        path = DISK_CACHE_DIR / (source.lower() + '.json.gz')
+        temp = DISK_CACHE_DIR / (source.lower() + '.tmp.gz')
+        payload = {'source': source, 'saved_at': datetime.now(timezone.utc).isoformat(), 'rows': rows}
+        with gzip.open(temp, 'wt', encoding='utf-8', compresslevel=2) as file:
+            json.dump(payload, file, separators=(',', ':'), ensure_ascii=True)
+        os.replace(temp, path)
+    except (OSError, ValueError, TypeError):
+        pass  # Cache failure must never block satellite observations.
+
+
+def _restore_recent_feeds():
+    restored = {}
+    now = datetime.now(timezone.utc)
+    for source in SOURCES:
+        try:
+            path = DISK_CACHE_DIR / (source.lower() + '.json.gz')
+            if not path.is_file() or now.timestamp() - path.stat().st_mtime > DISK_CACHE_MAX_AGE_SECONDS:
+                continue
+            with gzip.open(path, 'rt', encoding='utf-8') as file:
+                payload = json.load(file)
+            if payload.get('source') != source or not isinstance(payload.get('rows'), list):
+                continue
+            saved = datetime.fromisoformat(payload['saved_at'].replace('Z', '+00:00'))
+            if saved.tzinfo is None or not 0 <= (now-saved).total_seconds() <= DISK_CACHE_MAX_AGE_SECONDS:
+                continue
+            # Only preserve measurements within the actual rolling window.
+            cutoff = int(now.timestamp()) - 86400
+            rows = [r for r in payload['rows'] if isinstance(r, dict) and isinstance(r.get('ts'), int)
+                    and cutoff <= r['ts'] <= int(now.timestamp()) + 300 and r.get('source') == source]
+            if rows:
+                restored[source] = (rows, saved.isoformat())
+        except (OSError, EOFError, ValueError, TypeError, KeyError, gzip.BadGzipFile):
+            continue
+    if not restored:
+        return False
+    with LOCK:
+        for source, (rows, at) in restored.items():
+            FEED_ROWS[source] = rows
+            FEED[source].update(state='cached', last_success=at, error=None)
+        errors = {name: 'Not yet fetched' for name in SOURCES if name not in restored}
+        data = _build_snapshot([r for rows,_ in restored.values() for r in rows], errors)
+        data['retrieved_at'] = max(at for _,at in restored.values())
+        data['source_retrieved_at'] = {name: f['last_success'] for name,f in FEED.items()}
+        data['restored_cache'] = True
+        CACHE.update(time=0, result=data, version=CACHE['version']+1)
+    return True
+
+
+def _warm_start():
+    _restore_recent_feeds()
+    _start_refresh()
+
+
+# Starlette 1.x removed app.add_event_handler. Use the supported ASGI
+# lifespan context so saved observations are restored and feeds refresh at startup.
+from contextlib import asynccontextmanager
+
+
+@asynccontextmanager
+async def _firector_lifespan(_app):
+    _warm_start()
+    yield
+
+
+app.router.lifespan_context = _firector_lifespan
+
+
+def _refresh_world(key):
+    global REFRESHING
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = {pool.submit(download_source, source, key): source for source in SOURCES}
+            for future in as_completed(futures):
+                source = futures[future]
+                try:
+                    rows = future.result()
+                    with LOCK:
+                        FEED_ROWS[source] = rows
+                        FEED[source].update(state='processing', last_success=datetime.now(timezone.utc).isoformat(), error=None)
+                    threading.Thread(target=_save_feed_to_disk, args=(source, rows), daemon=True).start()
+                except Exception as exc:
+                    # Never return raw request URLs (they contain the API key).
+                    message = str(exc)[:160] if isinstance(exc, ValueError) and key not in str(exc) and 'http' not in str(exc).lower() else f'{type(exc).__name__}: NASA request failed'
+                    with LOCK:
+                        FEED[source].update(state='cached_error' if source in FEED_ROWS else 'error', error=message)
+                with LOCK:
+                    errors = {n: f['error'] or f['state'] for n,f in FEED.items() if f['state'] not in ('online','processing')}
+                    observations = [p for rows in FEED_ROWS.values() for p in rows]
+                    have_source = bool(FEED_ROWS)
+                # Each completed feed can publish a snapshot without waiting for the other.
+                if have_source:
+                    result = _build_snapshot(observations, errors)
+                    with LOCK:
+                        result['source_retrieved_at'] = {n:f['last_success'] for n,f in FEED.items()}
+                        result['restored_cache'] = False
+                        CACHE.update(time=time.monotonic(), result=result, version=CACHE['version']+1)
+                        if FEED[source]['state'] == 'processing':
+                            FEED[source]['state'] = 'online'
+                    record_audit(result)
+    except Exception as exc:
+        with LOCK:
+            for name,f in FEED.items():
+                if f['state'] in ('downloading','processing'):
+                    f.update(state='cached_error' if name in FEED_ROWS else 'error',error='Refresh processing failed: '+type(exc).__name__)
+    finally:
+        with LOCK:
+            REFRESHING=False
+
+
+def _start_refresh():
+    global REFRESHING, LAST_ATTEMPT
+    with LOCK:
+        if REFRESHING:
+            return
+        key=os.environ.get('NASA_FIRMS_KEY','').strip()
+        if not key:
+            for f in FEED.values():
+                f.update(state='missing_key',error='NASA_FIRMS_KEY missing from FIRECTOR/.env')
+            return
+        interval = RETRY_SECONDS if any(f['error'] for f in FEED.values()) else CACHE_TTL
+        if LAST_ATTEMPT is not None and time.monotonic()-LAST_ATTEMPT < interval:
+            return
+        LAST_ATTEMPT=time.monotonic()
+        REFRESHING=True
+        for f in FEED.values():
+            f.update(state='downloading',error=None)
+        threading.Thread(target=_refresh_world,args=(key,),daemon=True).start()
+
+
+@app.get('/api/world/feed-status')
+def feed_status():
+    _start_refresh()
+    with LOCK:
+        return {'sources': {name:dict(f) for name,f in FEED.items()},
+                'refreshing': REFRESHING, 'snapshot_available': CACHE['result'] is not None,
+                'snapshot_version':CACHE['version'],
+                'note':'Retrieval status, not confirmation of current wildfire activity.'}
+
+
+def load_world():
+    _start_refresh()
+    with LOCK:
+        if CACHE['result'] is not None:
+            return CACHE['result']
+        detail='; '.join(name+': '+(f['error'] or f['state']) for name,f in FEED.items())
+    raise HTTPException(status_code=503,detail='No satellite snapshot available yet. '+detail)
 
 
 @app.get('/api/world/summary')
 def world_summary():
     result = load_world()
-    return {k: v for k, v in result.items() if k != 'events'}
+    return {k: v for k, v in result.items() if k not in ('events','member_index')}
 
 
 def longitude_visible(lon, west, east):
@@ -346,11 +604,23 @@ def longitude_visible(lon, west, east):
 def world_map(
     west: float = Query(-180, ge=-180, le=180), south: float = Query(-85, ge=-90, le=90),
     east: float = Query(180, ge=-180, le=180), north: float = Query(85, ge=-90, le=90),
-    zoom: int = Query(3, ge=1, le=19)
+    zoom: int = Query(3, ge=1, le=19), night_only: bool = Query(False),
+    include_review: bool = Query(False)
 ):
     result = load_world()
-    visible = [e for e in result['events'] if south <= e['lat'] <= north
-               and longitude_visible(e['lon'], west, east)]
+    # Keep old snapshots from displaying observations beyond the intended 24h.
+    # Production snapshots have ISO retrieval timestamps. Legacy test fixtures
+    # can omit them; still retain backward compatibility for such test data.
+    try:
+        datetime.fromisoformat(result['retrieved_at'].replace('Z','+00:00'))
+        current_cutoff = int(time.time()) - 86400
+    except (ValueError,TypeError,KeyError,AttributeError):
+        current_cutoff = float('-inf')
+    visible = [e for e in result['events']
+               if (current_cutoff == float('-inf') or current_cutoff <= e['latest'] <= int(time.time())+300)
+               and south <= e['lat'] <= north and longitude_visible(e['lon'],west,east)
+               and (include_review or e.get('screening_status','candidate')=='candidate')
+               and (not night_only or e.get('night_count',0)>0)]
     # Display clustering is NOT fire fusion. At detail zoom show every candidate
     # event independently so separate nearby fires aren't visually hidden.
     cell = max(0.002, 45 * 360.0 / (256.0 * (2 ** zoom)))
@@ -362,34 +632,43 @@ def world_map(
         if b is None:
             buckets[k] = {'lat': e['lat'], 'lon': e['lon'], 'events': 1,
                           'observations': e['count'], 'latest': e['latest'],
-                          'event': e}
+                          'event': e, 'frp_peak_mw': e.get('frp_peak_mw'),
+                          'screening_status':e.get('screening_status')}
         else:
             b['events'] += 1
             b['observations'] += e['count']
             b['latest'] = max(b['latest'], e['latest'])
+            peaks=[v for v in (b.get('frp_peak_mw'), e.get('frp_peak_mw')) if v is not None]
+            b['frp_peak_mw']=max(peaks) if peaks else None
     markers = []
     for b in buckets.values():
         item = {'lat': b['lat'], 'lon': b['lon'], 'events': b['events'],
-                'observations': b['observations'], 'latest': b['latest']}
+                'observations': b['observations'], 'latest': b['latest'], 'frp_peak_mw': b.get('frp_peak_mw')}
         if b['events'] == 1:
             item['event'] = b['event']
+            item['screening_status'] = b.get('screening_status')
         markers.append(item)
     # Avoid rendering a massive point cloud when zoomed out over dense global areas.
     markers.sort(key=lambda m: m['latest'], reverse=True)
     return {'markers': markers[:3500], 'visible_event_count': len(visible),
             'display_clustering_enabled': zoom < 11,
             'markers_limited': len(markers) > 3500,
-            'source_errors': result['source_errors'], 'retrieved_at': result['retrieved_at']}
+            'source_errors': result['source_errors'], 'retrieved_at': result['retrieved_at'],
+            'include_review':include_review, 'screening_counts':result.get('screening_counts',{})}
 
 
 @app.get('/api/world/nearest')
 def world_nearest(lat: float = Query(..., ge=-90, le=90),
-                  lon: float = Query(..., ge=-180, le=180)):
+                  lon: float = Query(..., ge=-180, le=180),
+                  include_review: bool = Query(False)):
     result = load_world()
-    if not result['events']:
+    now = int(time.time())
+    events=[e for e in result['events'] if now-86400 <= e['latest'] <= now+300
+            and (include_review or e.get('screening_status')=='candidate')]
+    if not events:
         return {'nearest': None}
     target = {'lat': lat, 'lon': lon}
-    event = min(result['events'], key=lambda p: distance_km(target, p))
+    event = min(events, key=lambda p: distance_km(target, p))
     return {'nearest': {'distance_km': round(distance_km(target, event), 1), 'event': event},
             'retrieved_at': result['retrieved_at']}
 
@@ -419,6 +698,9 @@ def world_quality():
         'fetched_rows_24h': data['fetched_row_count'],
         'exact_repeated_source_rows_removed': data['exact_duplicate_rows'],
         'candidate_events_24h': data['event_count'],
+        'screened_possible_fire_events_24h':data['screened_event_count'],
+        'screening_counts':data['screening_counts'],
+        'screening_note':'Screened fire candidates are not confirmed wildfires; missing NASA type is never assumed to mean vegetation',
         'provisionally_grouped_observations': data['raw_count'] - data['event_count'],
         'duplicate_claim_status': 'No validated real-world duplicate-removal accuracy available',
         'ambiguous_groups': data['ambiguous_groups'],
@@ -427,8 +709,10 @@ def world_quality():
         'source_errors': errors,
         'source_types': ['NASA FIRMS VIIRS NOAA-20 NRT', 'NASA FIRMS MODIS NRT'],
         'deduplication': {
-            'method': 'exact identical-row removal followed by provisional footprint-aware grouping with bounded diameter and ambiguity safeguards',
+            'method': 'exact identical-row removal followed by complete-pair footprint/time grouping; coarse Meteosat merges disabled',
             'pixel_level_sentinel_meteosat_analysis': False,
+            'sentinel3_review_endpoint': '/api/sentinel3/review',
+            'coarse_meteosat_merges_enabled': False,
             'exact_source_row_dedup': True,
             'same_sensor_distance_km': 'dynamic from scan/track dimensions',
             'same_sensor_time_minutes': '25 same pass; up to 480 repeat pass',
@@ -548,7 +832,7 @@ def world_risk():
         fresh = (_risk_cache['result'] is not None
                  and time.monotonic() - _risk_cache['at'] < RISK_TTL)
         if not fresh:
-            areas = build_risk(world['events'])
+            areas = build_risk(candidate_events(world['events']))
             _risk_cache.update(at=time.monotonic(), result={
                 'areas': areas, 'computed_at': datetime.now(timezone.utc).isoformat(),
                 'basis': 'Recent VIIRS/MODIS hotspot activity + Open-Meteo weather (temperature, humidity, wind, 3-day rain)',
@@ -887,3 +1171,24 @@ def meteosat_probe(lat: float = Query(..., ge=-90, le=90), lon: float = Query(..
     except requests.RequestException as exc:
         raise HTTPException(status_code=502, detail=type(exc).__name__)
     return {'layer': status['wms_layer'], 'parsed': parse_msg_pixel(raw), 'raw': raw[:2000]}
+
+# Register independent feature review routes.
+import sentinel3  # noqa: E402,F401
+
+# Public search-engine discovery. No indexing is guaranteed by these endpoints.
+from fastapi.responses import PlainTextResponse, Response
+SITE_URL = 'https://firector-astroarmonia.onrender.com'
+
+
+@app.get('/robots.txt', response_class=PlainTextResponse, include_in_schema=False)
+def robots_txt():
+    return 'User-agent: *\nAllow: /\nSitemap: ' + SITE_URL + '/sitemap.xml\n'
+
+
+@app.get('/sitemap.xml', include_in_schema=False)
+def site_map():
+    content = ('<?xml version="1.0" encoding="UTF-8"?>'
+               '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+               '<url><loc>' + SITE_URL + '/</loc></url></urlset>')
+    return Response(content, media_type='application/xml')
+

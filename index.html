@@ -1,6 +1,16 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>FIRECTOR — Worldwide Fire Intelligence</title>
+<title>FIRECTOR — Satellite Fire Monitoring | by ASTROARMONIA</title>
+<meta name="description" content="FIRECTOR by ASTROARMONIA is a free global satellite fire-observation map with NASA VIIRS and MODIS hotspots, Sentinel-3A/B supporting imagery, and burned-area review. Research prototype, not an emergency alert service.">
+<meta name="robots" content="index,follow,max-image-preview:large">
+<link rel="canonical" href="https://firector-astroarmonia.onrender.com/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="FIRECTOR">
+<meta property="og:title" content="FIRECTOR — Satellite Fire Monitoring">
+<meta property="og:description" content="Explore worldwide VIIRS and MODIS satellite fire observations and supporting Sentinel-3A/B data. By ASTROARMONIA.">
+<meta property="og:url" content="https://firector-astroarmonia.onrender.com/">
+<meta name="theme-color" content="#f3efe6">
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"WebSite","name":"FIRECTOR","alternateName":"FIRECTOR by ASTROARMONIA","url":"https://firector-astroarmonia.onrender.com/","description":"Worldwide satellite fire observations and supporting imagery. Research prototype, not an emergency alert service."}</script>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
 <style>
 :root{--cream:#f3efe6;--paper:#fffcf6;--edge:#ded9cd;--ink:#262d28;--muted:#777d74;--olive:#536a54;--red:#b35f43}
@@ -18,10 +28,26 @@ header{padding:17px 26px;background:var(--paper);border-bottom:1px solid var(--e
 <div class="layout"><aside><div class="eyebrow">Data Sources</div>
 <div class="source"><strong>VIIRS</strong><span class="tag" id="viirsStatus">Checking</span></div>
 <div class="source"><strong>MODIS</strong><span class="tag" id="modisStatus">Checking</span></div>
+<div class="source"><strong>Sentinel-3 A/B</strong><span class="tag" id="s3abStatus">Not checked</span></div>
 <div class="source"><strong>Sentinel-2</strong><span class="tag ok">Catalogue</span></div>
 <div class="source"><strong>Meteosat MSG</strong><span class="tag" id="msgStatus">Checking WMS</span></div>
 <h2>Data Control</h2><button class="full" id="refreshBtn">Refresh observations</button><button class="secondary full" id="locBtn">Use my location</button><button class="secondary full" id="worldBtn">View whole world</button>
-<p class="hint">FIRECTOR checks for updated NASA data every 5 minutes. Satellite observations may arrive hours after acquisition.</p>
+<p class="hint">FIRECTOR checks feed progress every 3 seconds and requests fresh NASA data every 5 minutes (failed feeds retry sooner). Satellite observations may arrive hours after acquisition.</p>
+<h2>Fire screening</h2>
+<label class="sw"><input type="checkbox" id="showAllThermalToggle"><i></i>Show all thermal detections (including review)</label>
+<p class="hint" id="screeningStatus">Default: show screened possible-fire candidates only. Other heat sources and uncertain detections are preserved for review; a hidden marker is NOT proof there is no fire.</p>
+<h2>Sentinel-3 monitoring</h2>
+<label class="sw"><input type="checkbox" id="intensityToggle"><i></i>Fire intensity (FRP)</label>
+<p class="hint">Marker colors show NASA peak pixel FRP; Sentinel-3 FRP is shown separately in evidence results. MW, not flame temperature or fire size.</p>
+<label class="sw"><input type="checkbox" id="nightToggle"><i></i>Night observations only</label>
+<label class="sw"><input type="checkbox" id="autoS3Toggle"><i></i>Cross-check selected fire automatically</label>
+<label class="hint" for="s3Platform">Imagery platform</label> <select id="s3Platform" style="width:100%;padding:7px"><option value="A">Sentinel-3A</option><option value="B">Sentinel-3B</option></select>
+<label class="sw"><input type="checkbox" id="s3FrpToggle"><i></i>Sentinel-3 FRP imagery</label>
+<label class="sw"><input type="checkbox" id="s3RgbToggle"><i></i>Smoke / true-colour imagery</label>
+<label class="sw"><input type="checkbox" id="s3AodToggle"><i></i>Aerosol optical depth</label>
+<label class="sw"><input type="checkbox" id="s3LstToggle"><i></i>Measured land surface temperature</label>
+<p class="hint" id="s3OverlayStatus" role="status">Sentinel-3A/B layers will be discovered from EUMETView when requested. Smoke imagery is visual review only; availability, coverage and image dates vary.</p>
+<p class="hint"><a href="https://view.eumetsat.int/" target="_blank" rel="noopener noreferrer">Official EUMETView</a> · <a href="https://land.copernicus.eu/en/products/vegetation/burnt-area-v4-daily-300m" target="_blank" rel="noopener noreferrer">Sentinel-3 burned-area dataset (300 m)</a></p>
 <h2>Fire risk areas</h2><label class="sw"><input type="checkbox" id="riskToggle"><i></i>Show high-risk areas</label><div class="legend"><span><b style="background:#e3b341"></b>Elevated</span><span><b style="background:#e27d1f"></b>High</span><span><b style="background:#8a2b8f"></b>Very high</span></div><p class="hint" id="riskStatus">Off. Diamonds mark areas with recent satellite hotspots plus hot, dry or windy weather. Experimental, not an official rating.</p>
 <h2>Burned Earth</h2>
 <label class="sw"><input type="checkbox" id="burnedEarthToggle"><i></i>Show burned areas</label>
@@ -29,13 +55,13 @@ header{padding:17px 26px;background:var(--paper);border-bottom:1px solid var(--e
 <p class="burn-info burn-note">Copernicus GWIS · worldwide, preliminary mapping for the last 30 days. These are <b>preliminary estimated perimeters</b> derived from MODIS/VIIRS, not live thermal imagery or confirmed fire boundaries. Coverage and display vary with map zoom; some fires may be absent.</p>
 <p class="burn-info"><a href="https://gwis.jrc.ec.europa.eu/apps/gwis_current_situation/" target="_blank" rel="noopener noreferrer">Open official GWIS burned-area viewer</a></p>
 <h2>Data quality</h2><div class="status" id="qualityStatus">Not evaluated</div><h2>Source Status</h2><div class="status" id="status">Preparing first request…</div>
-<h2>Fire Fusion v6 <span class="tag ok" id="fusionState">AUTO · STARTING</span></h2><p class="hint">Automatic candidate grouping starts when the dashboard opens and re-runs after each successful NASA refresh. Fusion uses reported NASA pixel dimensions and observation times, with a capped group diameter and safeguards against chaining separate hotspots. Ambiguous observations remain separate. Meteosat fire pixels are used to merge groups that sit on the same Meteosat pixel (where covered). Sentinel-2 is review-only and does not merge anything. Event counts are not confirmed fire counts.</p>
-<h2>Independent imagery review</h2><p class="hint">Meteosat merges only groups sharing one fire pixel, in its coverage area. Sentinel-2 catalogue records cannot prove duplicates.</p><label class="hint"><input id="msgOverlay" type="checkbox" disabled> Show Meteosat FRP overlay (visual)</label><p class="small"><a href="https://lsa-saf.eumetsat.int/en/data/map-service/" target="_blank" rel="noopener noreferrer">Official Meteosat fire map</a></p>
+<h2>Fire Fusion v6.1 <span class="tag ok" id="fusionState">AUTO · STARTING</span></h2><p class="hint">Automatic candidate grouping starts when the dashboard opens and re-runs after each successful NASA refresh. Fusion uses reported NASA pixel dimensions and observation times, with a capped group diameter and safeguards against chaining separate hotspots. Ambiguous observations remain separate. Every pair in a group must meet footprint/time compatibility. Sentinel-3 offers time/location evidence; shared coarse Meteosat pixels no longer merge groups. Event counts are not confirmed fire counts.</p>
+<h2>Independent imagery review</h2><p class="hint">Sentinel-3 evidence is checked per selected event. Meteosat and Sentinel-2 remain supporting imagery only. Independent incident identity is not established.</p><label class="hint"><input id="msgOverlay" type="checkbox" disabled> Show Meteosat FRP overlay (visual)</label><p class="small"><a href="https://lsa-saf.eumetsat.int/en/data/map-service/" target="_blank" rel="noopener noreferrer">Official Meteosat fire map</a></p>
 </aside>
-<main><div class="eyebrow">Global Operations / Last 24 Hours — Research prototype, not emergency dispatch</div><h1>Latest fire observations</h1><div class="hint">Worldwide NASA FIRMS VIIRS + MODIS · Observations are not real-time emergency alerts</div>
-<div class="metrics"><div class="metric"><small>Raw observations</small><strong class="data" id="rawCount">—</strong></div><div class="metric"><small>Candidate events</small><strong class="data" id="eventCount">—</strong></div><div class="metric"><small>Observations grouped (estimated)</small><strong class="data" id="mergedCount">—</strong></div><div class="metric"><small>Last observed (UTC)</small><strong style="font-size:15px" id="latest">—</strong></div></div>
-<div class="map-box"><div class="mapbar"><span>Satellite detections · Zoom to separate clusters</span><span id="mapLabel">Loading</span></div><div id="map"></div></div>
-<div class="details"><strong id="detailTitle">Select a fire event</strong><p id="detailBody">Click a marker to inspect its contributing VIIRS and MODIS observations.</p><button class="secondary" id="sentinelBtn" disabled>Find Sentinel-2 imagery</button><div id="sentinelResults" class="small"></div><div class="line"></div><strong>Verification evidence</strong><p class="small">Inspect whether supporting data are available and recent enough to be useful. This is not an automatic duplicate confirmation.</p><button class="secondary" id="evidenceBtn" disabled>Check Sentinel-2 + Meteosat evidence</button><div id="evidenceResults" class="small" role="status" aria-live="polite"></div><p class="small" id="verificationState">Select an event to inspect supporting sources.</p><p class="small" id="msgEvidence">Meteosat WMS status is being checked.</p><p class="small"><b>Decision:</b> unverified candidate grouping. No automatic independent verification is implemented.</p></div>
+<main><div class="eyebrow">Global Operations / Last 24 Hours — Research prototype, not emergency dispatch</div><h1>Latest fire observations</h1><div class="hint">NASA FIRMS VIIRS + MODIS · Possible-fire screening, not confirmed wildfires. Review-only thermal detections may include genuine fires.</div>
+<div class="metrics"><div class="metric"><small>Raw observations</small><strong class="data" id="rawCount">—</strong></div><div class="metric"><small>Screened possible fires</small><strong class="data" id="eventCount">—</strong></div><div class="metric"><small>All candidate groups</small><strong class="data" id="mergedCount">—</strong></div><div class="metric"><small>Last observed (UTC)</small><strong style="font-size:15px" id="latest">—</strong></div></div>
+<div class="map-box"><div class="mapbar"><span>Screened candidates · Toggle all thermal detections to review exclusions</span><span id="mapLabel">Loading</span></div><div id="map"></div></div>
+<div class="details"><strong id="detailTitle">Select a fire event</strong><p id="detailBody">Click a marker to inspect its contributing VIIRS and MODIS observations.</p><button class="secondary" id="sentinelBtn" disabled>Find Sentinel-2 imagery</button><div id="sentinelResults" class="small"></div><div class="line"></div><strong>Fire intensity and progression</strong><div id="frpHistory" class="small">Select an event to inspect peak FRP by acquisition.</div><button class="secondary" id="s3ReviewBtn" disabled>Cross-check Sentinel-3A/B</button><div id="s3ReviewResult" class="small" role="status" style="white-space:pre-wrap"></div><div class="line"></div><strong>Verification evidence</strong><p class="small">Inspect whether supporting data are available and recent enough to be useful. This is not an automatic duplicate confirmation.</p><button class="secondary" id="evidenceBtn" disabled>Check Sentinel-2 + Meteosat evidence</button><div id="evidenceResults" class="small" role="status" aria-live="polite"></div><p class="small" id="verificationState">Select an event to inspect supporting sources.</p><p class="small" id="msgEvidence">Meteosat WMS status is being checked.</p><p class="small"><b>Decision:</b> unverified candidate grouping. Sentinel-3 evidence is not proof of identical incidents; it does not remove markers.</p></div>
 </main><aside class="right"><div class="eyebrow">Location Intelligence</div><h2>Your position</h2><div id="locationText" class="small">Location not shared</div><h2>Closest detected hotspot</h2><div id="distance" style="font-size:27px;font-weight:750">—</div><p class="hint" id="distanceHint">Allow location access to calculate the distance to the nearest candidate event in the last 24 hours.</p><div class="line"></div><h2>Feed health / audit</h2><div class="small" id="auditInfo">Awaiting first retrieval</div><h2>Latest refresh</h2><div class="small" id="retrieved">Not loaded</div><h2>Coverage</h2><p class="hint">Worldwide, rolling 24-hour window. Zooming out groups markers visually; zoom to level 11+ to see individual candidate events. Grouped map circles are not additional fire events.</p><p class="hint">Never use this prototype to decide whether an area is safe. Consult official emergency authorities.</p></aside></div>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
@@ -46,17 +72,38 @@ const markers=L.layerGroup().addTo(map), person=L.layerGroup().addTo(map);
 let selected=null,coords=null,revision=0,loading=false;
 function showUTC(value){return value?new Date(value).toISOString().slice(0,16).replace('T',' ')+' UTC':'—'}
 function fmt(n){return Number(n).toLocaleString()}
+function frpColor(v){return v==null?'#999999':v<10?'#e5b544':v<50?'#e38a30':v<150?'#cf4e30':'#842952'}
 function message(t,err=false){$('status').textContent=t;$('status').className=err?'status error':'status'}
 async function getJSON(url){const r=await fetch(url,{cache:'no-store'});let v;try{v=await r.json()}catch{throw Error('Unexpected server response')};if(!r.ok)throw Error(typeof v.detail==='string'?v.detail:JSON.stringify(v.detail||v));return v}
-async function loadSummary(){try{const d=await getJSON('/api/world/summary');$('rawCount').textContent=fmt(d.raw_count);$('eventCount').textContent=fmt(d.event_count);$('mergedCount').textContent=fmt(d.raw_count-d.event_count);$('latest').textContent=showUTC(d.latest_observation);$('retrieved').textContent=showUTC(d.retrieved_at);$('auditInfo').textContent='NASA fetch complete; aggregate audit available at /api/world/audit';$('viirsStatus').textContent=d.source_errors.VIIRS?'ERROR':'ONLINE';$('modisStatus').textContent=d.source_errors.MODIS?'ERROR':'ONLINE';$('viirsStatus').className=d.source_errors.VIIRS?'tag':'tag ok';$('modisStatus').className=d.source_errors.MODIS?'tag':'tag ok';if(d.meteosat_crosscheck)$('auditInfo').textContent='Meteosat check: '+d.meteosat_crosscheck.status+' · '+d.meteosat_crosscheck.groups_merged+' groups merged';message(Object.keys(d.source_errors).length?'Some feeds failed: '+JSON.stringify(d.source_errors):'Feeds loaded. Auto Fusion active — unvalidated; results not independently verified. Refresh every 5 minutes.');$('headerStatus').textContent='LAST 24 HOURS';$('fusionState').textContent='AUTO · ON';$('fusionState').className='tag ok';loadQuality();if(coords)nearest();return true}catch(e){message(e.message,true);$('headerStatus').textContent='DATA UNAVAILABLE';$('fusionState').textContent='AUTO · DATA ERROR';$('fusionState').className='tag';return false}}
+let lastSnapshotVersion=-1;
+function renderFeedStatus(d){
+ const labels={not_started:'NOT STARTED',cached:'CACHED',downloading:'DOWNLOADING',processing:'PROCESSING',online:'DATA RECEIVED',cached_error:'CACHED / ERROR',error:'ERROR',missing_key:'KEY MISSING'};
+ for(const [name,f] of Object.entries(d.sources)){
+   const el=$(name==='VIIRS'?'viirsStatus':'modisStatus');
+   el.textContent=labels[f.state]||f.state;el.className=f.state==='online'?'tag ok':'tag';
+   el.title=(f.error||'')+(f.last_success?' · Last successful download: '+showUTC(f.last_success):'');
+ }
+ const details=Object.entries(d.sources).map(([n,f])=>n+': '+(f.error||labels[f.state])+(f.last_success?' · last download '+showUTC(f.last_success):'')).join('\n');
+ message(details+(d.refreshing?'\nUpdating independently; available observations stay visible.':'')+'\nCandidate hotspots, not confirmed fires.',!d.snapshot_available&&!d.refreshing);
+ $('headerStatus').textContent=d.snapshot_available?(d.refreshing?'CACHED / UPDATING':'LAST 24 HOURS SNAPSHOT'):(d.refreshing?'CONNECTING NASA':'DATA UNAVAILABLE');
+ $('fusionState').textContent=d.snapshot_available?'AUTO · SNAPSHOT':(d.refreshing?'AUTO · PROCESSING':'AUTO · NO DATA');
+ $('fusionState').className=d.snapshot_available?'tag ok':'tag';
+ if(!d.snapshot_available)$('mapLabel').textContent=d.refreshing?'Waiting for first NASA download…':'No data available (not zero fires)';
+}
+async function loadSummary(){const d=await getJSON('/api/world/summary');$('rawCount').textContent=fmt(d.raw_count);$('eventCount').textContent=fmt(d.screened_event_count);$('mergedCount').textContent=fmt(d.event_count);$('latest').textContent=showUTC(d.latest_observation);$('retrieved').textContent=showUTC(d.retrieved_at);const c=d.screening_counts||{};$('screeningStatus').textContent=fmt(c.candidate||0)+' screened candidates · '+fmt(c.review||0)+' require review · '+fmt((c.industrial_review||0)+(c.other_heat||0))+' flagged industrial/non-vegetation. No classifier can guarantee all fires are found. Use the switch to see excluded hotspots.';loadQuality();if(coords)nearest();return true;}
 function safeText(s){const d=document.createElement('div');d.textContent=String(s);return d.innerHTML}
-function chooseEvent(ev){selected=ev;$('detailTitle').textContent=(ev.ambiguous?'Ambiguous / kept separate · ':'Candidate group · ')+ev.count+' observation(s)';const pieces=ev.examples.map(o=>`${safeText(o.source)} — ${showUTC(o.datetime)} — ${o.lat.toFixed(4)}, ${o.lon.toFixed(4)}`);$('detailBody').innerHTML=`${safeText(ev.fusion_note||'Unverified candidate grouping')}<br>Sources: ${ev.sources.map(safeText).join(', ')}<br>Latest: ${showUTC(new Date(ev.latest*1000).toISOString())}<br><br>${pieces.join('<br>')}`;$('sentinelBtn').disabled=false;$('evidenceBtn').disabled=false;$('evidenceResults').textContent='Evidence has not been checked for this event.';$('sentinelResults').textContent=''}
+function chooseEvent(ev){selected=ev;$('detailTitle').textContent=(ev.screening_status==='candidate'?'Possible fire · ':'Thermal anomaly for review · ')+ev.count+' observation(s)';const pieces=ev.examples.map(o=>`${safeText(o.source)} — ${showUTC(o.datetime)} — ${o.lat.toFixed(4)}, ${o.lon.toFixed(4)}`);$('detailBody').innerHTML=`<b>Screening:</b> ${safeText(ev.screening_reason||'Unverified')}<br>${safeText(ev.fusion_note||'Unverified candidate grouping')}<br>Sources: ${ev.sources.map(safeText).join(', ')}<br>Latest: ${showUTC(new Date(ev.latest*1000).toISOString())}<br><br>${pieces.join('<br>')}`;$('sentinelBtn').disabled=false;$('evidenceBtn').disabled=false;$('evidenceResults').textContent='Evidence has not been checked for this event.';$('sentinelResults').textContent=''}
 async function loadQuality(){try{const q=await getJSON('/api/world/quality');const age=q.latest_observation_age_minutes;const ageText=age===null?'none available':Math.max(0,age).toFixed(0)+' min old';$('qualityStatus').textContent='Feed: '+q.data_state+' | Latest observation: '+ageText+' | Ambiguous groups: '+q.ambiguous_groups+' | Exact source-row repeats removed: '+q.exact_repeated_source_rows_removed+' | Independent accuracy: NOT VALIDATED';$('auditInfo').textContent='Last retrieval: '+showUTC(q.retrieved_at)+' | Audit: /api/world/audit'}catch(e){$('qualityStatus').textContent='Quality check unavailable: '+e.message}}
 async function loadMap(){const rev=++revision;const b=map.getBounds();const width=b.getEast()-b.getWest();const wrap=x=>((x+180)%360+360)%360-180;
 const west=width>=360?-180:wrap(b.getWest());const east=width>=360?180:wrap(b.getEast());
-const q=new URLSearchParams({west:west.toFixed(4),south:Math.max(-90,b.getSouth()).toFixed(4),east:east.toFixed(4),north:Math.min(90,b.getNorth()).toFixed(4),zoom:Math.round(map.getZoom())});try{const data=await getJSON('/api/world/map?'+q);if(rev!==revision)return;markers.clearLayers();for(const m of data.markers){const many=m.events>1;const cm=L.circleMarker([m.lat,m.lon],{radius:many?Math.min(19,8+Math.log2(m.events+1)*2):6,color:many?'#6d705b':'#b45f42',fillColor:many?'#78846b':'#c96a4b',fillOpacity:.72,weight:1.5}).addTo(markers);if(many){cm.bindTooltip(fmt(m.events)+' candidate events');cm.on('click',()=>map.setView([m.lat,m.lon],Math.min(map.getZoom()+3,12)))}else if(m.event){cm.bindTooltip('1 event · '+m.observations+' observation(s)');cm.on('click',()=>chooseEvent(m.event))}}$('mapLabel').textContent=fmt(data.visible_event_count)+' candidate events in view'+(data.display_clustering_enabled?' · display clustering at this zoom':' · individual events at this zoom')+(data.markers_limited?' · marker limit applied':'')}catch(e){if(rev===revision)message('Map: '+e.message,true)}}
-async function refresh(){if(loading)return;loading=true;$('refreshBtn').disabled=true;$('fusionState').textContent='AUTO · PROCESSING';message('Loading latest observations and automatically grouping candidate overlaps.');try{if(await loadSummary()){await loadMap();loadRisk()}}finally{loading=false;$('refreshBtn').disabled=false}}
-async function nearest(){if(!coords)return;try{const d=await getJSON(`/api/world/nearest?lat=${coords.lat}&lon=${coords.lon}`);if(!d.nearest){$('distance').textContent='No observations';$('distanceHint').textContent='No candidate events in the loaded window';return}$('distance').textContent=fmt(d.nearest.distance_km)+' km';$('distanceHint').textContent='Straight-line distance to the nearest candidate event; not fire spread or safety distance.'}catch(e){$('distanceHint').textContent=e.message}}
+const q=new URLSearchParams({night_only:String($('nightToggle').checked),include_review:String($('showAllThermalToggle').checked),west:west.toFixed(4),south:Math.max(-90,b.getSouth()).toFixed(4),east:east.toFixed(4),north:Math.min(90,b.getNorth()).toFixed(4),zoom:Math.round(map.getZoom())});try{const data=await getJSON('/api/world/map?'+q);if(rev!==revision)return;markers.clearLayers();for(const m of data.markers){const many=m.events>1;const isReview=!many && m.screening_status && m.screening_status!=='candidate';const cm=L.circleMarker([m.lat,m.lon],{radius:many?Math.min(19,8+Math.log2(m.events+1)*2):6,color:isReview?'#777d74':many?'#6d705b':'#b45f42',fillColor:isReview?'#a1a39b':$('intensityToggle').checked?frpColor(m.frp_peak_mw):(many?'#78846b':'#c96a4b'),fillOpacity:isReview?.45:.72,weight:1.5,dashArray:isReview?'3 3':null}).addTo(markers);if(many){cm.bindTooltip(fmt(m.events)+' candidate events');cm.on('click',()=>map.setView([m.lat,m.lon],Math.min(map.getZoom()+3,12)))}else if(m.event){cm.bindTooltip((isReview?'Review-only thermal anomaly':'Possible fire (unverified)')+' · '+m.observations+' observation(s) · peak FRP '+(m.frp_peak_mw==null?'unavailable':m.frp_peak_mw+' MW'));cm.on('click',()=>chooseEvent(m.event))}}$('mapLabel').textContent=fmt(data.visible_event_count)+($('nightToggle').checked?' candidate events with night observations in view':' detections in view')+(data.display_clustering_enabled?' · display clustering at this zoom':' · individual events at this zoom')+(data.markers_limited?' · marker limit applied':'')}catch(e){if(rev===revision)$('mapLabel').textContent='Map snapshot unavailable: '+e.message}}
+async function refresh(){if(loading)return;loading=true;try{
+ const state=await getJSON('/api/world/feed-status');renderFeedStatus(state);
+ if(state.snapshot_available && state.snapshot_version!==lastSnapshotVersion){
+   await loadSummary();await loadMap();lastSnapshotVersion=state.snapshot_version;loadRisk();
+ }
+ }catch(e){message('NASA status: '+e.message,true);$('headerStatus').textContent='CONNECTION ERROR';$('viirsStatus').textContent='STATUS UNAVAILABLE';$('modisStatus').textContent='STATUS UNAVAILABLE';}finally{loading=false;}}
+async function nearest(){if(!coords)return;try{const d=await getJSON(`/api/world/nearest?lat=${coords.lat}&lon=${coords.lon}&include_review=${$('showAllThermalToggle').checked}`);if(!d.nearest){$('distance').textContent='No observations';$('distanceHint').textContent='No candidate events in the loaded window';return}$('distance').textContent=fmt(d.nearest.distance_km)+' km';$('distanceHint').textContent='Straight-line distance to the nearest candidate event; not fire spread or safety distance.'}catch(e){$('distanceHint').textContent=e.message}}
 function locate(){if(!navigator.geolocation){$('locationText').textContent='Geolocation unavailable';return}$('locationText').textContent='Requesting browser permission…';navigator.geolocation.getCurrentPosition(p=>{coords={lat:p.coords.latitude,lon:p.coords.longitude};$('locationText').textContent=coords.lat.toFixed(4)+', '+coords.lon.toFixed(4);person.clearLayers();L.circleMarker([coords.lat,coords.lon],{radius:8,color:'#2d6282',fillColor:'#78a6ba',fillOpacity:1}).addTo(person).bindPopup('Your location');map.setView([coords.lat,coords.lon],7);nearest()},e=>{$('locationText').textContent='Location unavailable: '+e.message},{timeout:15000,maximumAge:30000})}
 $('evidenceBtn').addEventListener('click', async () => {
   if (!selected) return;
@@ -82,7 +129,7 @@ $('evidenceBtn').addEventListener('click', async () => {
   }
 });
 $('sentinelBtn').addEventListener('click',async()=>{if(!selected)return;$('sentinelResults').textContent='Searching Sentinel-2 catalogue…';try{const d=await getJSON(`/api/sentinel2?lat=${selected.lat}&lon=${selected.lon}`);$('sentinelResults').textContent=`${d.count} catalogue records found. `+d.images.map(x=>`${x.acquired?.slice(0,10)||'unknown date'}: ${x.name}`).join(' · ')}catch(e){$('sentinelResults').textContent='Imagery search failed: '+e.message}});
-$('refreshBtn').addEventListener('click',refresh);$('locBtn').addEventListener('click',locate);$('worldBtn').addEventListener('click',()=>map.setView([15,0],2));map.on('moveend',loadMap);refresh();setInterval(refresh,300000);
+$('refreshBtn').addEventListener('click',refresh);$('locBtn').addEventListener('click',locate);$('worldBtn').addEventListener('click',()=>map.setView([15,0],2));map.on('moveend',loadMap);refresh();setInterval(refresh,3000);
 </script>
 <script>
 // Supporting evidence: show public Meteosat WMS visually; never count it as verification.
@@ -126,7 +173,7 @@ chooseEvent = function(event) {
   originalChooseEvent(event);
   const evidence = document.getElementById('verificationState');
   evidence.textContent = 'Candidate ' + event.id + ': ' + event.count +
-    ' raw observations. Provisional pixel-footprint-aware matching with time and event-size safeguards. Ambiguous cases stay separate. Sentinel-2 imagery has not been analysed.';
+    ' raw observations. Provisional pixel-footprint-aware matching with time and event-size safeguards. Ambiguous cases stay separate. Sentinel-3 review does not establish incident identity.';
 };
 setupMeteosatEvidence();
 </script>
@@ -261,5 +308,71 @@ map.on('zoomend',()=>{
     burnMessage('GWIS imagery enabled ('+source.name+'). Burned areas are estimated, not confirmed fire perimeters.'+burnZoomHint());
   }
 });
+</script>
+<script>
+// Independent satellite layers and per-event cross-checks. Never merge on missing evidence.
+let s3StatusPromise=null, s3Layers=[], s3Revision=0, s3ReviewRevision=0;
+const s3Controls={frp_map:'s3FrpToggle',rgb:'s3RgbToggle',aod:'s3AodToggle',lst:'s3LstToggle'};
+function clearS3Layers(){for(const layer of s3Layers) map.removeLayer(layer);s3Layers=[];}
+async function getS3Status(){
+ if(!s3StatusPromise){s3StatusPromise=getJSON('/api/sentinel3/status').then(d=>{
+   const a=d.platforms.A,b=d.platforms.B;
+   $('s3abStatus').textContent=(a.frp_features||b.frp_features)?'FRP ADVERTISED':(d.errors.WFS?'WFS UNAVAILABLE':'FRP NOT LISTED');
+   return d;
+ }).catch(e=>{s3StatusPromise=null;$('s3abStatus').textContent='UNAVAILABLE';throw e});}
+ return s3StatusPromise;
+}
+async function setS3Layers(){
+ const rev=++s3Revision; clearS3Layers();
+ const requested=Object.entries(s3Controls).filter(([k,id])=>$(id).checked);
+ if(!requested.length){$('s3OverlayStatus').textContent='Satellite imagery off.';return;}
+ $('s3OverlayStatus').textContent='Discovering provider layers…';
+ try{
+   const d=await getS3Status();if(rev!==s3Revision)return;
+   const p=$('s3Platform').value, msgs=[], states={};
+   const pane=map.getPane('sentinel3Pane')||map.createPane('sentinel3Pane');pane.style.zIndex=360;pane.style.pointerEvents='none';
+   function render(){if(rev!==s3Revision)return;$('s3OverlayStatus').textContent=[...msgs,...Object.entries(states).map(([k,v])=>k+': '+v)].join(' · ')+' · Provider-default image date; not necessarily current or cloud-free.';}
+   for(const [kind] of requested){
+     let info=d.platforms[p][kind],label='3'+p+' '+kind;
+     if(!info && kind==='rgb' && p!=='C' && d.combined_rgb){info=d.combined_rgb;label='3A/B RGB composite';}
+     if(!info){msgs.push(label+' not advertised');continue;}
+     states[label]='loading';
+     const layer=L.tileLayer.wms(d.wms_url,{layers:info.name,styles:'',format:'image/png',transparent:true,version:'1.1.1',opacity:kind==='frp_map'?.85:.55,pane:'sentinel3Pane',attribution:'EUMETSAT / Copernicus Sentinel-3',updateWhenIdle:true});
+     let loaded=0,errors=0;
+     layer.on('loading',()=>{if(rev!==s3Revision)return;loaded=errors=0;states[label]='loading';render()});
+     layer.on('tileload',()=>{if(rev!==s3Revision)return;loaded++;states[label]=errors?'partial imagery':'tiles received (coverage not verified)';render()});
+     layer.on('tileerror',()=>{if(rev!==s3Revision)return;errors++;states[label]=loaded?'partial imagery':'tile error';render()});
+     layer.addTo(map);s3Layers.push(layer);
+   }
+   render();
+ }catch(e){if(rev===s3Revision)$('s3OverlayStatus').textContent='Sentinel imagery unavailable: '+e.message;}
+}
+for(const id of Object.values(s3Controls))$(id).addEventListener('change',setS3Layers);
+$('s3Platform').addEventListener('change',setS3Layers);
+$('showAllThermalToggle').addEventListener('change',()=>{loadMap();if(coords)nearest()});
+$('nightToggle').addEventListener('change',loadMap);
+$('intensityToggle').addEventListener('change',loadMap);
+async function reviewS3(){
+ if(!selected)return;const ev=selected, rev=++s3ReviewRevision;
+ $('s3ReviewBtn').disabled=true;$('s3ReviewResult').textContent='Checking acquired Sentinel-3 fire pixels against observation locations and times…';
+ try{
+   const q=new URLSearchParams({event_id:ev.id,snapshot:ev.snapshot_group_id});
+   const d=await getJSON('/api/sentinel3/review?'+q);
+   if(rev!==s3ReviewRevision)return;
+   const labels={ambiguous:'Ambiguous evidence — separate candidates preserved',partial_evidence:'Partial supporting evidence — no merge',corroborated_candidate:'Spatial/time corroboration — incident identity unverified',no_matching_evidence:'No matching pixels returned; not proof of no fire',unavailable:'Independent data unavailable'};
+   const lines=[labels[d.state]||d.state,...Object.entries(d.sources||{}).map(([p,v])=>'3'+p+': '+v.state+(v.error?' ('+v.error+')':'')),...(d.hits||[]).slice(0,12).map(h=>h.platform+' · '+showUTC(new Date(h.ts*1000).toISOString())+' · '+h.nearest_km+' km · '+h.time_gap_min+' min · FRP '+(h.frp_mw==null?'unavailable':h.frp_mw+' MW')+(h.ambiguous?' · shared with nearby candidate':''))];
+   $('s3ReviewResult').textContent=lines.join('\n');
+ }catch(e){if(rev===s3ReviewRevision)$('s3ReviewResult').textContent='Review unavailable: '+e.message;}
+ finally{if(rev===s3ReviewRevision)$('s3ReviewBtn').disabled=false;}
+}
+const beforeS3Choose=chooseEvent;
+chooseEvent=function(ev){beforeS3Choose(ev);++s3ReviewRevision;$('s3ReviewBtn').disabled=false;$('s3ReviewResult').textContent='Not checked yet.';
+ const series=ev.frp_series||[];const history=$('frpHistory');history.style.whiteSpace='pre-wrap';
+ history.textContent='NASA peak pixel FRP: '+(ev.frp_peak_mw==null?'unavailable':ev.frp_peak_mw+' MW')+' · '+(ev.night_count||0)+' night observation(s)\n'+(series.length?series.map(v=>showUTC(new Date(v.ts*1000).toISOString())+' · '+v.source+' · '+v.peak_mw+' MW').join('\n'):'No FRP samples')+'\nChanges in measured heat are not a fire spread forecast.';
+ if($('autoS3Toggle').checked)reviewS3();
+};
+$('s3ReviewBtn').addEventListener('click',reviewS3);
+$('autoS3Toggle').addEventListener('change',()=>{if($('autoS3Toggle').checked && selected)reviewS3()});
+getS3Status().catch(()=>{});
 </script>
 </body></html>
